@@ -877,54 +877,122 @@ impl Device {
                     )
                 })?;
 
-            let mut initialized: Option<(Audio::IAudioClient, u32)> = None;
-            for (index, flags) in flag_variants.iter().enumerate() {
-                // A failed Initialize leaves the client unusable, so every retry needs
-                // a fresh one; only the first attempt reuses the client we already have.
-                let client = if index == 0 {
-                    audio_client.clone()
-                } else {
-                    match self.build_audioclient(activation_timeout) {
-                        Ok(client) => client,
-                        Err(err) => {
-                            log::warn!("wasapi: could not activate client for flags {flags:#010x}: {err}");
-                            continue;
+            // Strict shared-mode capture drivers (VMware Horizon / Teradici, RDP) reject a
+            // re-encoded format with E_INVALIDARG even though the endpoint records fine in
+            // the Windows Sound recorder. Windows guarantees the device's own GetMixFormat
+            // is accepted in shared mode, so try it verbatim first. It is only usable when
+            // it matches what the caller asked for: the bytes the capture client hands back
+            // must stay consistent with `config`/`sample_format`.
+            let device_mix: Option<WaveFormatExPtr> = if is_capture {
+                let probe = audio_client.clone();
+                match probe.GetMixFormat() {
+                    Ok(mix_ptr) => {
+                        let holder = WaveFormatExPtr(mix_ptr);
+                        let mix_config = format_from_waveformatex_ptr(holder.0, &probe);
+                        let described = mix_config.as_ref().map_or_else(
+                            || "unsupported".to_string(),
+                            |c| {
+                                format!(
+                                    "{} ch, {} Hz, {:?}",
+                                    c.channels(),
+                                    c.sample_rate(),
+                                    c.sample_format()
+                                )
+                            },
+                        );
+                        let matches = mix_config.as_ref().is_some_and(|c| {
+                            c.channels() == config.channels
+                                && c.sample_rate() == config.sample_rate
+                                && c.sample_format() == sample_format
+                        });
+                        log::info!(
+                            "wasapi: device mix format ({described}), requested {} ch, {} Hz, {sample_format:?}: {}",
+                            config.channels,
+                            config.sample_rate,
+                            if matches {
+                                "trying the mix format verbatim"
+                            } else {
+                                "differs, using the requested format"
+                            }
+                        );
+                        if matches {
+                            Some(holder)
+                        } else {
+                            None
                         }
                     }
-                };
-
-                match client.Initialize(
-                    Audio::AUDCLNT_SHAREMODE_SHARED,
-                    *flags,
-                    buffer_duration,
-                    0,
-                    &format_attempt.Format,
-                    None,
-                ) {
-                    Ok(()) => {
-                        log::info!(
-                            "wasapi: {} stream opened with flags {flags:#010x}",
-                            if is_capture { "capture" } else { "render" }
-                        );
-                        initialized = Some((client, *flags));
-                        break;
+                    Err(err) => {
+                        log::warn!("wasapi: GetMixFormat failed on this endpoint: {err}");
+                        None
                     }
-                    Err(err) => log::warn!(
-                        "wasapi: {} stream rejected with flags {flags:#010x}: {err}",
-                        if is_capture { "capture" } else { "render" }
-                    ),
+                }
+            } else {
+                None
+            };
+
+            let mut candidates: Vec<(&str, *const Audio::WAVEFORMATEX)> = Vec::new();
+            if let Some(mix) = device_mix.as_ref() {
+                candidates.push((
+                    "device mix format",
+                    mix.0 as *const Audio::WAVEFORMATEX,
+                ));
+            }
+            candidates.push(("requested format", &format_attempt.Format));
+
+            let mut initialized: Option<(Audio::IAudioClient, u32, Audio::WAVEFORMATEX)> = None;
+            // A failed Initialize leaves the client unusable, so every retry needs a fresh
+            // one; only the very first attempt reuses the client we already have.
+            let mut reused_client = false;
+            for &(label, format_ptr) in candidates.iter() {
+                for flags in flag_variants.iter() {
+                    let client = if reused_client {
+                        match self.build_audioclient(activation_timeout) {
+                            Ok(client) => client,
+                            Err(err) => {
+                                log::warn!("wasapi: could not activate client for flags {flags:#010x}: {err}");
+                                continue;
+                            }
+                        }
+                    } else {
+                        reused_client = true;
+                        audio_client.clone()
+                    };
+
+                    match client.Initialize(
+                        Audio::AUDCLNT_SHAREMODE_SHARED,
+                        *flags,
+                        buffer_duration,
+                        0,
+                        format_ptr,
+                        None,
+                    ) {
+                        Ok(()) => {
+                            log::info!(
+                                "wasapi: {} stream opened with the {label} (flags {flags:#010x})",
+                                if is_capture { "capture" } else { "render" }
+                            );
+                            initialized = Some((client, *flags, *format_ptr));
+                            break;
+                        }
+                        Err(err) => log::warn!(
+                            "wasapi: {} stream rejected with the {label} (flags {flags:#010x}): {err}",
+                            if is_capture { "capture" } else { "render" }
+                        ),
+                    }
+                }
+                if initialized.is_some() {
+                    break;
                 }
             }
 
-            let (audio_client, stream_flags) = initialized.ok_or_else(|| {
+            let (audio_client, stream_flags, waveformatex) = initialized.ok_or_else(|| {
                 Error::with_message(
                     ErrorKind::BackendError,
-                    "Failed to initialize audio client: every stream flag combination was rejected",
+                    "Failed to initialize audio client: neither the device mix format nor the requested format was accepted",
                 )
             })?;
 
             let event_driven = stream_flags & Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK != 0;
-            let waveformatex = format_attempt.Format;
 
             // obtaining the size of the samples buffer in number of frames
             let max_frames_in_buffer = audio_client

@@ -939,6 +939,31 @@ impl Device {
             }
             candidates.push(("requested format", &format_attempt.Format));
 
+            // What the driver says about its own format and period: a rejected Initialize with
+            // S_OK here means the call shape is what it objects to, not the format.
+            {
+                let mut default_period = 0i64;
+                let mut min_period = 0i64;
+                match audio_client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period)) {
+                    Ok(()) => log::info!(
+                        "wasapi: device period {default_period} hns (min {min_period})"
+                    ),
+                    Err(err) => log::warn!("wasapi: GetDevicePeriod failed: {err}"),
+                }
+                if let Some(mix) = device_mix.as_ref() {
+                    let mut closest: *mut Audio::WAVEFORMATEX = ptr::null_mut();
+                    let hr = audio_client.IsFormatSupported(
+                        Audio::AUDCLNT_SHAREMODE_SHARED,
+                        mix.0,
+                        Some(&mut closest),
+                    );
+                    if !closest.is_null() {
+                        let _closest = WaveFormatExPtr(closest);
+                    }
+                    log::info!("wasapi: IsFormatSupported(mix) -> {:#010x}", hr.0);
+                }
+            }
+
             let mut initialized: Option<(Audio::IAudioClient, u32, Audio::WAVEFORMATEX)> = None;
             // A failed Initialize leaves the client unusable, so every retry needs a fresh
             // one; only the very first attempt reuses the client we already have.
